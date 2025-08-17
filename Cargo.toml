@@ -1,0 +1,8 @@
+[package]
+name = "compositor-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+smithay = { version = "0.7", features = ["wayland_frontend"] }
+anyhow = "1"
