@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::Arc;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, AsFd};
 use anyhow::{Context, Result};
 
 use smithay::reexports::{
@@ -51,11 +51,10 @@ fn main() -> Result<()> {
     let sock_name = listener.socket_name().unwrap();
     println!("sock_name = {}", sock_name.to_str().unwrap());
 
-/*
     handle.insert_source(
-        Generic::new(listener.as_raw_fd(), Interest::READ, Mode::Level),
+        Generic::new(listener.as_fd().try_clone_to_owned()?, Interest::READ, Mode::Level),
         {
-            let display_handle = display.handle();
+            let mut display_handle = display.handle();
             move |_, _, _state: &mut State| -> Result<PostAction, io::Error> {
                 loop {
                     match listener.accept() {
@@ -73,7 +72,6 @@ fn main() -> Result<()> {
             }
         },
     )?;
-*/
 
 /*
     let display_fd = display.backend().poll_fd();
@@ -97,9 +95,9 @@ fn main() -> Result<()> {
     }).unwrap();
 */
 
-    let mut clients = Vec::new();
+//    let mut clients = Vec::new();
     loop {
-        if let Some(stream) = listener.accept().unwrap() {
+/*        if let Some(stream) = listener.accept().unwrap() {
             println!("Got a client: {:?}", stream);
 
             let client = display
@@ -108,7 +106,8 @@ fn main() -> Result<()> {
                 .unwrap();
             clients.push(client);
         }
-
+*/
+        event_loop.dispatch(None, &mut state)?;
         display.dispatch_clients(&mut state)
             .context("failed to dispatch clients")?;
         display.flush_clients()
