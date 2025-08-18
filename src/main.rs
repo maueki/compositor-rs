@@ -12,17 +12,66 @@ use smithay::reexports::{
         ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
         Client, Display,
+        protocol::{
+            wl_surface::WlSurface,
+            wl_buffer::WlBuffer,
+        },
     },
 };
+use smithay::{delegate_compositor, delegate_shm};
+use smithay::wayland::{
+    compositor::{CompositorState, CompositorHandler, CompositorClientState, SurfaceAttributes},
+    buffer::BufferHandler,
+    shm::{ShmState, ShmHandler},
+};
 
+#[derive(Debug)]
 struct State {
     _signal: LoopSignal,
+    compositor: CompositorState,
+    shm: ShmState,
 }
 
-#[derive(Default)]
-struct ClientHook;
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
 
-impl ClientData for ClientHook {
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client
+            .get_data::<ClientState>()
+            .expect("ClientState not attached")
+            .compositor_state
+    }
+
+    fn commit(&mut self, _surface: &WlSurface) {
+        // TODO
+    }
+}
+
+delegate_compositor!(State);
+
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {
+        // TODO
+    }
+}
+
+
+delegate_shm!(State);
+
+#[derive(Default)]
+struct ClientState {
+    compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {
         // クライアント接続直後
         println!("client initialized");
@@ -40,10 +89,20 @@ fn main() -> Result<()> {
     let handle = event_loop.handle();
     let signal = event_loop.get_signal();
 
-    let mut state = State { _signal: signal };
-
     let mut display: Display<State> = Display::new()
         .context("failed to create display")?;
+
+    let display_handle = display.handle();
+
+    let compositor = CompositorState::new::<State>(&display_handle);
+
+    let shm = ShmState::new::<State>(&display_handle, vec![]);
+
+    let mut state = State {
+        _signal: signal,
+        compositor,
+        shm,
+    };
 
     let mut listener = ListeningSocket::bind_auto("wayland", 0..32)
         .context("failed to bind")?;
@@ -60,7 +119,7 @@ fn main() -> Result<()> {
                     match listener.accept() {
                         Ok(Some(stream)) => {
                             display_handle
-                                .insert_client(stream, Arc::new(ClientHook))
+                                .insert_client(stream, Arc::new(ClientState::default()))
                                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
                         }
                         Ok(None) => break,
