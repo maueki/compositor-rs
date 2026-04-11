@@ -42,7 +42,7 @@ impl Dispatch<WlCompositor, (), State> for State {
     fn request(
         state: &mut State,
         _client: &Client,
-        resource: &WlCompositor,
+        _resource: &WlCompositor,
         request: wl_compositor::Request,
         _data: &(),
         _dh: &DisplayHandle,
@@ -50,17 +50,32 @@ impl Dispatch<WlCompositor, (), State> for State {
     ) {
         match request {
             wl_compositor::Request::CreateSurface { id } => {
-            //    let surface = data_init.init(id, ());
-            //    eprintln!("wl_compositor.create_surface");
-             //   state.surfaces.push(surface);
-            },
-            _ => {
-                // TODO
+                let surface = data_init.init(id, SurfaceData::default());
+                eprintln!("wl_compositor.create_surface -> {:?}", surface);
+                state.surfaces.push(surface);
             }
+            _ => {}
         }
     }
 }
 
+impl Dispatch<WlSurface, SurfaceData, State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WlSurface,
+        request: wl_surface::Request,
+        _data: &SurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            // wayland-server destroys the resource automatically; nothing to do here.
+            wl_surface::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let mut event_loop: EventLoop<State> =
@@ -79,6 +94,10 @@ fn main() -> anyhow::Result<()> {
         .context("failed to get socket name")?;
 
     eprintln!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
+
+    // Version 6 is the latest stable wl_compositor version; advertise it so
+    // modern clients can use wl_surface.offset and other v5/v6 requests.
+    dh.create_global::<State, WlCompositor, _>(6, ());
 
     loop_handle
         .insert_source(
@@ -108,10 +127,14 @@ fn main() -> anyhow::Result<()> {
     let mut state = State::default();
 
     loop {
+        // Drive calloop: processes I/O sources (e.g. new client connections).
         event_loop
             .dispatch(None, &mut state)
             .context("event loop dispatch failed")?;
 
+        // Drive wayland-server: parses incoming Wayland messages from connected clients
+        // and dispatches them to our Dispatch impls. Separate from calloop because
+        // wayland-server buffers messages internally rather than going through calloop.
         display
             .dispatch_clients(&mut state)
             .context("failed to dispatch clients")?;
