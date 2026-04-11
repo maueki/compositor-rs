@@ -25,6 +25,13 @@ struct State {
 #[derive(Debug, Default)]
 struct SurfaceData;
 
+/// User data for XdgSurface. Holds the WlSurface this xdg_surface was created for,
+/// so that xdg_surface requests can be associated with the underlying surface.
+struct XdgSurfaceData {
+    #[allow(dead_code)] // will be used when rendering reads back the associated surface
+    wl_surface: WlSurface,
+}
+
 /// Per-client user data. Currently a no-op placeholder.
 struct MyClientData;
 
@@ -117,7 +124,7 @@ impl Dispatch<XdgWmBase, (), State> for State {
         match request {
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
                 eprintln!("xdg_wm_base.get_xdg_surface -> {:?}", surface);
-                data_init.init(id, ());
+                data_init.init(id, XdgSurfaceData { wl_surface: surface });
             }
             // The client sends ping; we must pong to prove we're alive.
             xdg_wm_base::Request::Pong { serial } => {
@@ -129,13 +136,13 @@ impl Dispatch<XdgWmBase, (), State> for State {
     }
 }
 
-impl Dispatch<XdgSurface, (), State> for State {
+impl Dispatch<XdgSurface, XdgSurfaceData, State> for State {
     fn request(
         _state: &mut State,
         _client: &Client,
         resource: &XdgSurface,
         request: xdg_surface::Request,
-        _data: &(),
+        _data: &XdgSurfaceData,
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, State>,
     ) {
