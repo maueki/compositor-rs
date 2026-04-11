@@ -6,4 +6,5 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 calloop = "0.13"
+wayland-protocols = { version = "0.32.12", features = ["server"] }
 wayland-server = "0.31"

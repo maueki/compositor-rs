@@ -1,23 +1,31 @@
 use anyhow::Context;
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use std::sync::Arc;
+use wayland_protocols::xdg::shell::server::{
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, XdgToplevel},
+    xdg_wm_base::{self, XdgWmBase},
+};
 use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
     protocol::{
         wl_compositor::{self, WlCompositor},
         wl_surface::{self, WlSurface},
     },
-    Client, DataInit, Dispatch, Display, DisplayHandle, ListeningSocket, GlobalDispatch, New,
+    Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
 };
 
+/// Global compositor state. Tracks all surfaces created by clients.
 #[derive(Default)]
 struct State {
     surfaces: Vec<WlSurface>,
 }
 
+/// Per-surface user data. Currently empty; will hold surface state (buffer, damage, etc.).
 #[derive(Debug, Default)]
 struct SurfaceData;
 
+/// Per-client user data. Currently a no-op placeholder.
 struct MyClientData;
 
 impl ClientData for MyClientData {
@@ -25,6 +33,9 @@ impl ClientData for MyClientData {
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
 
+// --- wl_compositor ---
+
+/// Handles a client binding to the wl_compositor global.
 impl GlobalDispatch<WlCompositor, (), State> for State {
     fn bind(
         _state: &mut State,
@@ -38,6 +49,7 @@ impl GlobalDispatch<WlCompositor, (), State> for State {
     }
 }
 
+/// Handles requests sent to a bound wl_compositor object.
 impl Dispatch<WlCompositor, (), State> for State {
     fn request(
         state: &mut State,
@@ -77,6 +89,90 @@ impl Dispatch<WlSurface, SurfaceData, State> for State {
     }
 }
 
+// --- xdg_shell ---
+
+impl GlobalDispatch<XdgWmBase, (), State> for State {
+    fn bind(
+        _state: &mut State,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgWmBase>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<XdgWmBase, (), State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        resource: &XdgWmBase,
+        request: xdg_wm_base::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            xdg_wm_base::Request::GetXdgSurface { id, surface } => {
+                eprintln!("xdg_wm_base.get_xdg_surface -> {:?}", surface);
+                data_init.init(id, ());
+            }
+            // The client sends ping; we must pong to prove we're alive.
+            xdg_wm_base::Request::Pong { serial } => {
+                resource.ping(serial);
+            }
+            xdg_wm_base::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, (), State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        resource: &XdgSurface,
+        request: xdg_surface::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            xdg_surface::Request::GetToplevel { id } => {
+                let toplevel = data_init.init(id, ());
+                // Send an empty configure to let the client choose its own size,
+                // followed by xdg_surface.configure to complete the handshake.
+                toplevel.configure(0, 0, vec![]);
+                resource.configure(0);
+            }
+            // The client calls ack_configure after receiving our configure event;
+            // we don't need to track the serial here yet.
+            xdg_surface::Request::AckConfigure { serial: _ } => {}
+            xdg_surface::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, (), State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &XdgToplevel,
+        request: xdg_toplevel::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            xdg_toplevel::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut event_loop: EventLoop<State> =
         EventLoop::try_new().context("failed to create event loop")?;
@@ -98,6 +194,17 @@ fn main() -> anyhow::Result<()> {
     // Version 6 is the latest stable wl_compositor version; advertise it so
     // modern clients can use wl_surface.offset and other v5/v6 requests.
     dh.create_global::<State, WlCompositor, _>(6, ());
+    dh.create_global::<State, XdgWmBase, _>(6, ());
+
+    // Wake calloop whenever any connected client has data to read.
+    // Without this, dispatch(None) blocks indefinitely after the first batch
+    // because calloop has no source for client sockets.
+    loop_handle
+        .insert_source(
+            Generic::new(display.backend().poll_fd().try_clone_to_owned()?, Interest::READ, Mode::Level),
+            |_, _, _| Ok(PostAction::Continue),
+        )
+        .context("failed to insert display poll source")?;
 
     loop_handle
         .insert_source(
