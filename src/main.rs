@@ -3,11 +3,20 @@ use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use std::sync::Arc;
 use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
-    Display, ListeningSocket,
+    protocol::{
+        wl_compositor::{self, WlCompositor},
+        wl_surface::{self, WlSurface},
+    },
+    Client, DataInit, Dispatch, Display, DisplayHandle, ListeningSocket, GlobalDispatch, New,
 };
 
 #[derive(Default)]
-struct State;
+struct State {
+    surfaces: Vec<WlSurface>,
+}
+
+#[derive(Debug, Default)]
+struct SurfaceData;
 
 struct MyClientData;
 
@@ -15,6 +24,43 @@ impl ClientData for MyClientData {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
+
+impl GlobalDispatch<WlCompositor, (), State> for State {
+    fn bind(
+        _state: &mut State,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WlCompositor>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WlCompositor, (), State> for State {
+    fn request(
+        state: &mut State,
+        _client: &Client,
+        resource: &WlCompositor,
+        request: wl_compositor::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            wl_compositor::Request::CreateSurface { id } => {
+            //    let surface = data_init.init(id, ());
+            //    eprintln!("wl_compositor.create_surface");
+             //   state.surfaces.push(surface);
+            },
+            _ => {
+                // TODO
+            }
+        }
+    }
+}
+
 
 fn main() -> anyhow::Result<()> {
     let mut event_loop: EventLoop<State> =
