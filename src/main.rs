@@ -9,10 +9,14 @@ use wayland_protocols::xdg::shell::server::{
 use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
     protocol::{
+        wl_buffer::{self, WlBuffer},
         wl_compositor::{self, WlCompositor},
+        wl_shm::{self, WlShm},
+        wl_shm_pool::{self, WlShmPool},
         wl_surface::{self, WlSurface},
     },
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
+    WEnum,
 };
 
 /// Global compositor state. Tracks all surfaces created by clients.
@@ -30,6 +34,28 @@ struct SurfaceData;
 struct XdgSurfaceData {
     #[allow(dead_code)] // will be used when rendering reads back the associated surface
     wl_surface: WlSurface,
+}
+
+/// User data for WlShmPool. Holds the fd and size needed to create buffers from this pool.
+struct ShmPoolData {
+    #[allow(dead_code)] // will be used when mmap-ing the pool for rendering
+    fd: std::os::fd::OwnedFd,
+    #[allow(dead_code)] // will be used to validate buffer offsets against pool size
+    size: i32,
+}
+
+/// User data for WlBuffer created from a shm pool.
+struct ShmBufferData {
+    #[allow(dead_code)] // will be used when reading pixels from the buffer
+    offset: i32,
+    #[allow(dead_code)]
+    width: i32,
+    #[allow(dead_code)]
+    height: i32,
+    #[allow(dead_code)]
+    stride: i32,
+    #[allow(dead_code)]
+    format: WEnum<wl_shm::Format>,
 }
 
 /// Per-client user data. Currently a no-op placeholder.
@@ -91,6 +117,82 @@ impl Dispatch<WlSurface, SurfaceData, State> for State {
         match request {
             // wayland-server destroys the resource automatically; nothing to do here.
             wl_surface::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+// --- wl_shm ---
+
+impl GlobalDispatch<WlShm, (), State> for State {
+    fn bind(
+        _state: &mut State,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WlShm>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        let shm = data_init.init(resource, ());
+        // ARGB8888 and XRGB8888 are the two formats every compositor must support.
+        shm.format(wl_shm::Format::Argb8888);
+        shm.format(wl_shm::Format::Xrgb8888);
+    }
+}
+
+impl Dispatch<WlShm, (), State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WlShm,
+        request: wl_shm::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            wl_shm::Request::CreatePool { id, fd, size } => {
+                data_init.init(id, ShmPoolData { fd, size });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlShmPool, ShmPoolData, State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WlShmPool,
+        request: wl_shm_pool::Request,
+        _data: &ShmPoolData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, format } => {
+                data_init.init(id, ShmBufferData { offset, width, height, stride, format });
+            }
+            wl_shm_pool::Request::Destroy => {}
+            wl_shm_pool::Request::Resize { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, ShmBufferData, State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WlBuffer,
+        request: wl_buffer::Request,
+        _data: &ShmBufferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            // wayland-server destroys the resource automatically; nothing to do here.
+            wl_buffer::Request::Destroy => {}
             _ => {}
         }
     }
@@ -201,6 +303,7 @@ fn main() -> anyhow::Result<()> {
     // Version 6 is the latest stable wl_compositor version; advertise it so
     // modern clients can use wl_surface.offset and other v5/v6 requests.
     dh.create_global::<State, WlCompositor, _>(6, ());
+    dh.create_global::<State, WlShm, _>(1, ());
     dh.create_global::<State, XdgWmBase, _>(6, ());
 
     // Wake calloop whenever any connected client has data to read.
