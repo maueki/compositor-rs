@@ -2,6 +2,7 @@ use anyhow::Context;
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use wayland_protocols::xdg::shell::server::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
@@ -20,6 +21,15 @@ use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
     Resource, WEnum,
 };
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop as WinitEventLoop};
+use winit::window::WindowId;
+
+mod backend;
+use backend::WinitBackend;
+
+// --- wayland state ---
 
 /// Per-surface state stored in State, keyed by ObjectId.
 /// Stored here rather than in SurfaceData because Dispatch::request gives
@@ -329,14 +339,63 @@ impl Dispatch<XdgToplevel, (), State> for State {
     }
 }
 
+// --- app ---
+
+/// Top-level application state. Owns the Wayland display, calloop, and the output backend.
+struct App {
+    // 'static because all inserted sources (OwnedFd, ListeningSocket) are owned.
+    calloop: EventLoop<'static, State>,
+    wayland_display: Display<State>,
+    state: State,
+    backend: WinitBackend,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Create the compositor window on first resume.
+        if self.backend.window.is_none() {
+            self.backend.init_window(event_loop);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => self.backend.redraw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Poll so about_to_wait is called continuously, driving the Wayland event loop
+        // even when no window events are pending.
+        event_loop.set_control_flow(ControlFlow::Poll);
+
+        // Dispatch calloop with zero timeout so we never block winit's event loop.
+        self.calloop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .expect("calloop dispatch failed");
+        self.wayland_display
+            .dispatch_clients(&mut self.state)
+            .expect("wayland dispatch_clients failed");
+        self.wayland_display
+            .flush_clients()
+            .expect("wayland flush_clients failed");
+
+        if let Some(window) = &self.backend.window {
+            window.request_redraw();
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    let mut event_loop: EventLoop<State> =
+    let event_loop: EventLoop<'static, State> =
         EventLoop::try_new().context("failed to create event loop")?;
     let loop_handle = event_loop.handle();
 
-    let mut display: Display<State> =
+    let mut wayland_display: Display<State> =
         Display::new().context("failed to create wayland display")?;
-    let mut dh = display.handle();
+    let mut dh = wayland_display.handle();
 
     let listening_socket =
         ListeningSocket::bind_auto("wayland", 1..32).context("failed to bind wayland socket")?;
@@ -358,7 +417,11 @@ fn main() -> anyhow::Result<()> {
     // because calloop has no source for client sockets.
     loop_handle
         .insert_source(
-            Generic::new(display.backend().poll_fd().try_clone_to_owned()?, Interest::READ, Mode::Level),
+            Generic::new(
+                wayland_display.backend().poll_fd().try_clone_to_owned()?,
+                Interest::READ,
+                Mode::Level,
+            ),
             |_, _, _| Ok(PostAction::Continue),
         )
         .context("failed to insert display poll source")?;
@@ -366,7 +429,7 @@ fn main() -> anyhow::Result<()> {
     loop_handle
         .insert_source(
             Generic::new(listening_socket, Interest::READ, Mode::Level),
-            move |_, listening_socket, _state| {
+            move |_, listening_socket, _| {
                 loop {
                     match listening_socket.accept() {
                         Ok(Some(stream)) => {
@@ -382,29 +445,20 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-
                 Ok(PostAction::Continue)
             },
         )
         .context("failed to insert listening socket source")?;
 
-    let mut state = State::default();
+    let mut app = App {
+        calloop: event_loop,
+        wayland_display,
+        state: State::default(),
+        backend: WinitBackend::new(),
+    };
 
-    loop {
-        // Drive calloop: processes I/O sources (e.g. new client connections).
-        event_loop
-            .dispatch(None, &mut state)
-            .context("event loop dispatch failed")?;
+    let winit_loop = WinitEventLoop::new().context("failed to create winit event loop")?;
+    winit_loop.run_app(&mut app)?;
 
-        // Drive wayland-server: parses incoming Wayland messages from connected clients
-        // and dispatches them to our Dispatch impls. Separate from calloop because
-        // wayland-server buffers messages internally rather than going through calloop.
-        display
-            .dispatch_clients(&mut state)
-            .context("failed to dispatch clients")?;
-
-        display
-            .flush_clients()
-            .context("failed to flush clients")?;
-    }
+    Ok(())
 }
