@@ -1,6 +1,7 @@
 use anyhow::Context;
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 use wayland_protocols::xdg::shell::server::{
@@ -27,7 +28,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop as WinitEventLoo
 use winit::window::WindowId;
 
 mod backend;
-use backend::WinitBackend;
+use backend::{Backend, WinitBackend};
 
 // --- wayland state ---
 
@@ -42,11 +43,18 @@ struct SurfaceState {
     pending_buffer: Option<WlBuffer>,
 }
 
+/// Events emitted by the compositor during dispatch, consumed by App to drive the backend.
+/// Keeping this separate from Backend means State has no knowledge of how frames are displayed.
+enum CompositorEvent {
+    SurfaceCommitted { pixels: Vec<u8>, width: u32, height: u32, stride: u32 },
+}
+
 /// Global compositor state.
 #[derive(Default)]
 struct State {
     surfaces: Vec<WlSurface>,
     surface_states: HashMap<ObjectId, SurfaceState>,
+    pending_events: Vec<CompositorEvent>,
 }
 
 /// Per-surface user data. Currently empty; will hold surface state (buffer, damage, etc.).
@@ -60,23 +68,20 @@ struct XdgSurfaceData {
     wl_surface: WlSurface,
 }
 
-/// User data for WlShmPool. Holds the fd and size needed to create buffers from this pool.
+/// User data for WlShmPool.
 struct ShmPoolData {
-    #[allow(dead_code)] // will be used when mmap-ing the pool for rendering
-    fd: std::os::fd::OwnedFd,
+    // Arc so the fd can be shared with every WlBuffer created from this pool.
+    fd: Arc<std::os::fd::OwnedFd>,
     #[allow(dead_code)] // will be used to validate buffer offsets against pool size
     size: i32,
 }
 
 /// User data for WlBuffer created from a shm pool.
 struct ShmBufferData {
-    #[allow(dead_code)] // will be used when reading pixels from the buffer
+    fd: Arc<std::os::fd::OwnedFd>, // shared with the parent ShmPoolData
     offset: i32,
-    #[allow(dead_code)]
     width: i32,
-    #[allow(dead_code)]
     height: i32,
-    #[allow(dead_code)]
     stride: i32,
     #[allow(dead_code)]
     format: WEnum<wl_shm::Format>,
@@ -153,8 +158,18 @@ impl Dispatch<WlSurface, SurfaceData, State> for State {
                 for cb in surface_state.pending_frame_callbacks.drain(..) {
                     cb.done(0);
                 }
-                // Release the buffer back to the client so it can reuse it.
                 if let Some(buffer) = surface_state.pending_buffer.take() {
+                    if let Some(buf_data) = buffer.data::<ShmBufferData>() {
+                        if let Some(pixels) = read_shm_pixels(buf_data) {
+                            state.pending_events.push(CompositorEvent::SurfaceCommitted {
+                                pixels,
+                                width: buf_data.width as u32,
+                                height: buf_data.height as u32,
+                                stride: buf_data.stride as u32,
+                            });
+                        }
+                    }
+                    // Release the buffer back to the client so it can reuse it.
                     buffer.release();
                 }
             }
@@ -209,7 +224,7 @@ impl Dispatch<WlShm, (), State> for State {
     ) {
         match request {
             wl_shm::Request::CreatePool { id, fd, size } => {
-                data_init.init(id, ShmPoolData { fd, size });
+                data_init.init(id, ShmPoolData { fd: Arc::new(fd), size });
             }
             _ => {}
         }
@@ -222,13 +237,13 @@ impl Dispatch<WlShmPool, ShmPoolData, State> for State {
         _client: &Client,
         _resource: &WlShmPool,
         request: wl_shm_pool::Request,
-        _data: &ShmPoolData,
+        data: &ShmPoolData,
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, State>,
     ) {
         match request {
             wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, format } => {
-                data_init.init(id, ShmBufferData { offset, width, height, stride, format });
+                data_init.init(id, ShmBufferData { fd: data.fd.clone(), offset, width, height, stride, format });
             }
             wl_shm_pool::Request::Destroy => {}
             wl_shm_pool::Request::Resize { .. } => {}
@@ -339,6 +354,18 @@ impl Dispatch<XdgToplevel, (), State> for State {
     }
 }
 
+/// mmap the shm pool fd and copy the buffer's pixel region into a Vec.
+fn read_shm_pixels(buf: &ShmBufferData) -> Option<Vec<u8>> {
+    let mmap = memmap2::MmapRaw::map_raw(buf.fd.as_raw_fd()).ok()?;
+    let start = buf.offset as usize;
+    let len = (buf.height * buf.stride) as usize;
+    let data = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
+    if start + len > data.len() {
+        return None;
+    }
+    Some(data[start..start + len].to_vec())
+}
+
 // --- app ---
 
 /// Top-level application state. Owns the Wayland display, calloop, and the output backend.
@@ -378,6 +405,16 @@ impl ApplicationHandler for App {
         self.wayland_display
             .dispatch_clients(&mut self.state)
             .expect("wayland dispatch_clients failed");
+
+        // Bridge compositor events to the backend. State has no knowledge of Backend.
+        for event in self.state.pending_events.drain(..) {
+            match event {
+                CompositorEvent::SurfaceCommitted { pixels, width, height, stride } => {
+                    self.backend.present(&pixels, width, height, stride);
+                }
+            }
+        }
+
         self.wayland_display
             .flush_clients()
             .expect("wayland flush_clients failed");
