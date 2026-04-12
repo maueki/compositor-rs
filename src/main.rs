@@ -1,5 +1,6 @@
 use anyhow::Context;
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
+use std::collections::HashMap;
 use std::sync::Arc;
 use wayland_protocols::xdg::shell::server::{
     xdg_surface::{self, XdgSurface},
@@ -7,22 +8,35 @@ use wayland_protocols::xdg::shell::server::{
     xdg_wm_base::{self, XdgWmBase},
 };
 use wayland_server::{
-    backend::{ClientData, ClientId, DisconnectReason},
+    backend::{ClientData, ClientId, DisconnectReason, ObjectId},
     protocol::{
         wl_buffer::{self, WlBuffer},
+        wl_callback::WlCallback,
         wl_compositor::{self, WlCompositor},
         wl_shm::{self, WlShm},
         wl_shm_pool::{self, WlShmPool},
         wl_surface::{self, WlSurface},
     },
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
-    WEnum,
+    Resource, WEnum,
 };
 
-/// Global compositor state. Tracks all surfaces created by clients.
+/// Per-surface state stored in State, keyed by ObjectId.
+/// Stored here rather than in SurfaceData because Dispatch::request gives
+/// only &D (immutable) for user data; mutable access requires going through State.
+#[derive(Default)]
+struct SurfaceState {
+    /// Frame callbacks waiting to be fired on the next commit.
+    pending_frame_callbacks: Vec<WlCallback>,
+    /// Buffer attached but not yet committed.
+    pending_buffer: Option<WlBuffer>,
+}
+
+/// Global compositor state.
 #[derive(Default)]
 struct State {
     surfaces: Vec<WlSurface>,
+    surface_states: HashMap<ObjectId, SurfaceState>,
 }
 
 /// Per-surface user data. Currently empty; will hold surface state (buffer, damage, etc.).
@@ -106,19 +120,52 @@ impl Dispatch<WlCompositor, (), State> for State {
 
 impl Dispatch<WlSurface, SurfaceData, State> for State {
     fn request(
-        _state: &mut State,
+        state: &mut State,
         _client: &Client,
-        _resource: &WlSurface,
+        resource: &WlSurface,
         request: wl_surface::Request,
         _data: &SurfaceData,
         _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, State>,
+        data_init: &mut DataInit<'_, State>,
     ) {
+        let surface_state = state.surface_states.entry(resource.id()).or_default();
         match request {
+            wl_surface::Request::Attach { buffer, .. } => {
+                surface_state.pending_buffer = buffer;
+            }
+            wl_surface::Request::Frame { callback } => {
+                let callback = data_init.init(callback, ());
+                surface_state.pending_frame_callbacks.push(callback);
+            }
+            wl_surface::Request::Commit => {
+                // Fire all pending frame callbacks so the client's animation loop continues.
+                // Use time=0 for now; a real compositor would pass milliseconds since boot.
+                for cb in surface_state.pending_frame_callbacks.drain(..) {
+                    cb.done(0);
+                }
+                // Release the buffer back to the client so it can reuse it.
+                if let Some(buffer) = surface_state.pending_buffer.take() {
+                    buffer.release();
+                }
+            }
             // wayland-server destroys the resource automatically; nothing to do here.
             wl_surface::Request::Destroy => {}
             _ => {}
         }
+    }
+}
+
+impl Dispatch<WlCallback, (), State> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WlCallback,
+        _request: wayland_server::protocol::wl_callback::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, State>,
+    ) {
+        // WlCallback has no requests; this impl is required by the type system.
     }
 }
 
