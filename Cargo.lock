@@ -270,6 +270,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "calloop",
+ "drm",
  "memmap2",
  "pollster",
  "softbuffer",

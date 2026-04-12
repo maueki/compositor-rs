@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+drm = "0.14"
 bytemuck = "1.25.0"
 calloop = "0.13"
 memmap2 = "0.9.10"

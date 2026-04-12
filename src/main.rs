@@ -28,6 +28,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop as WinitEventLoo
 use winit::window::{WindowAttributes, WindowId};
 
 mod backend;
+mod drm_dev;
 mod renderer;
 use backend::{GpuFrame, VulkanBackend};
 use renderer::{CommittedBuffer, VulkanRenderer};
