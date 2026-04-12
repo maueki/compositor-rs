@@ -25,10 +25,12 @@ use wayland_server::{
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop as WinitEventLoop};
-use winit::window::WindowId;
+use winit::window::{WindowAttributes, WindowId};
 
 mod backend;
-use backend::{Backend, WinitBackend};
+mod renderer;
+use backend::{GpuFrame, VulkanBackend};
+use renderer::{CommittedBuffer, VulkanRenderer};
 
 // --- wayland state ---
 
@@ -43,10 +45,10 @@ struct SurfaceState {
     pending_buffer: Option<WlBuffer>,
 }
 
-/// Events emitted by the compositor during dispatch, consumed by App to drive the backend.
-/// Keeping this separate from Backend means State has no knowledge of how frames are displayed.
+/// Events emitted by the compositor during dispatch, consumed by App to drive the renderer.
+/// State has no knowledge of how frames are composited or displayed.
 enum CompositorEvent {
-    SurfaceCommitted { pixels: Vec<u8>, width: u32, height: u32, stride: u32 },
+    SurfaceCommitted { buffer: CommittedBuffer },
 }
 
 /// Global compositor state.
@@ -162,10 +164,12 @@ impl Dispatch<WlSurface, SurfaceData, State> for State {
                     if let Some(buf_data) = buffer.data::<ShmBufferData>() {
                         if let Some(pixels) = read_shm_pixels(buf_data) {
                             state.pending_events.push(CompositorEvent::SurfaceCommitted {
-                                pixels,
-                                width: buf_data.width as u32,
-                                height: buf_data.height as u32,
-                                stride: buf_data.stride as u32,
+                                buffer: CommittedBuffer::Shm {
+                                    pixels,
+                                    width: buf_data.width as u32,
+                                    height: buf_data.height as u32,
+                                    stride: buf_data.stride as u32,
+                                },
                             });
                         }
                     }
@@ -368,27 +372,45 @@ fn read_shm_pixels(buf: &ShmBufferData) -> Option<Vec<u8>> {
 
 // --- app ---
 
-/// Top-level application state. Owns the Wayland display, calloop, and the output backend.
+/// Top-level application state. Owns the Wayland display, calloop, renderer, and backend.
 struct App {
     // 'static because all inserted sources (OwnedFd, ListeningSocket) are owned.
     calloop: EventLoop<'static, State>,
     wayland_display: Display<State>,
     state: State,
-    backend: WinitBackend,
+    // Both are None until `resumed` fires and the window is created.
+    gpu_backend: Option<VulkanBackend>,
+    gpu_renderer: Option<VulkanRenderer>,
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Create the compositor window on first resume.
-        if self.backend.window.is_none() {
-            self.backend.init_window(event_loop);
-        }
+        // Initialize once: create the window, then build the Vulkan backend and renderer.
+        if self.gpu_backend.is_some() { return; }
+
+        let attrs = WindowAttributes::default().with_title("compositor-rs");
+        let window = Arc::new(
+            event_loop.create_window(attrs).expect("failed to create window"),
+        );
+
+        let backend = VulkanBackend::new(window, event_loop.owned_display_handle());
+        let renderer = VulkanRenderer::new(
+            backend.device().clone(),
+            backend.queue().clone(),
+            backend.surface_format(),
+        );
+        self.gpu_backend = Some(backend);
+        self.gpu_renderer = Some(renderer);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.backend.redraw(),
+            WindowEvent::Resized(size) => {
+                if let Some(backend) = &mut self.gpu_backend {
+                    backend.resize(size.width.max(1), size.height.max(1));
+                }
+            }
             _ => {}
         }
     }
@@ -406,22 +428,27 @@ impl ApplicationHandler for App {
             .dispatch_clients(&mut self.state)
             .expect("wayland dispatch_clients failed");
 
-        // Bridge compositor events to the backend. State has no knowledge of Backend.
-        for event in self.state.pending_events.drain(..) {
-            match event {
-                CompositorEvent::SurfaceCommitted { pixels, width, height, stride } => {
-                    self.backend.present(&pixels, width, height, stride);
-                }
+        self.state.surfaces.retain(|s| s.is_alive());
+
+        // Drain committed buffers from Wayland dispatch. State knows nothing about rendering.
+        let buffers: Vec<_> = self.state
+            .pending_events
+            .drain(..)
+            .map(|e| match e { CompositorEvent::SurfaceCommitted { buffer } => buffer })
+            .collect();
+
+        if let (Some(backend), Some(renderer)) = (&mut self.gpu_backend, &mut self.gpu_renderer) {
+            // Render every frame: clears to background when no surfaces are committed.
+            if let Some(GpuFrame { surface_texture, view, mut encoder }) = backend.begin_frame() {
+                renderer.render(&mut encoder, &view, &buffers);
+                backend.end_frame(GpuFrame { surface_texture, view, encoder });
             }
+            backend.window().request_redraw();
         }
 
         self.wayland_display
             .flush_clients()
             .expect("wayland flush_clients failed");
-
-        if let Some(window) = &self.backend.window {
-            window.request_redraw();
-        }
     }
 }
 
@@ -491,7 +518,8 @@ fn main() -> anyhow::Result<()> {
         calloop: event_loop,
         wayland_display,
         state: State::default(),
-        backend: WinitBackend::new(),
+        gpu_backend: None,
+        gpu_renderer: None,
     };
 
     let winit_loop = WinitEventLoop::new().context("failed to create winit event loop")?;
